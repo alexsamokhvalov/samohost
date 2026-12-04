@@ -374,3 +374,53 @@ describe("parseDomainAdd via parseArgs — DCV default", () => {
     }
   });
 });
+
+describe("parseArgs: app settings", () => {
+  test("set, unset and list parse; stdin is not read while parsing", () => {
+    expect(parseArgs(["app", "settings", "set", "vm-a", "notes-a"])).toEqual({
+      kind: "app-settings",
+      input: { vm: "vm-a", app: "notes-a", op: "set", payload: "", noRestart: false },
+      json: false,
+    });
+    expect(parseArgs(["app", "settings", "unset", "vm-a", "notes-a", "--no-restart", "--json"])).toEqual({
+      kind: "app-settings",
+      input: { vm: "vm-a", app: "notes-a", op: "unset", payload: "", noRestart: true },
+      json: true,
+    });
+    expect(parseArgs(["app", "settings", "list", "vm-a", "notes-a", "--json"])).toEqual({
+      kind: "app-settings",
+      input: { vm: "vm-a", app: "notes-a", op: "list", payload: "", noRestart: false },
+      json: true,
+    });
+  });
+
+  test("without an op, with an unknown op, flag or argument count: usage error", () => {
+    expect(() => parseArgs(["app", "settings"])).toThrow(UsageError);
+    expect(() => parseArgs(["app", "settings", "show", "vm-a", "notes-a"])).toThrow("app settings requires set | unset | list");
+    expect(() => parseArgs(["app", "settings", "list", "vm-a", "notes-a", "--no-restart"])).toThrow(UsageError);
+    expect(() => parseArgs(["app", "settings", "set", "vm-a", "notes-a", "--value", "x"])).toThrow(UsageError);
+    expect(() => parseArgs(["app", "settings", "set", "vm-a"])).toThrow("app settings set requires <vm> <app>");
+  });
+
+  test("an argument with = is refused with exit 2 and the exact message", async () => {
+    const errs: string[] = [];
+    const code = await main(["app", "settings", "set", "vm-a", "notes-a", "SAMO_A=abc123"], () => undefined, (s) => errs.push(s));
+    expect(code).toBe(2);
+    expect(errs[0]).toBe("error: settings are read from stdin, never from arguments");
+    expect(errs.join("\n")).not.toContain("abc123");
+    expect(() => parseArgs(["app", "settings", "set", "vm-a", "notes-a", "--set=SAMO_A=1"])).toThrow(
+      "settings are read from stdin, never from arguments",
+    );
+  });
+
+  test("app settings without an op prints the usage; the help lists the command", async () => {
+    const errs: string[] = [];
+    expect(await main(["app", "settings"], () => undefined, (s) => errs.push(s))).toBe(2);
+    expect(errs[0]).toBe("error: app settings requires set | unset | list");
+    expect(errs.join("\n")).toContain("samohost app settings set|unset <vm> <app> [--no-restart] [--json]");
+    const outs: string[] = [];
+    await main(["--help"], (s) => outs.push(s), () => undefined);
+    expect(outs.join("\n")).toContain("samohost app settings list <vm> <app> [--json]");
+    expect(outs.join("\n")).toContain("set reads NAME=value lines from stdin");
+  });
+});

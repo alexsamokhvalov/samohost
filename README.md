@@ -684,10 +684,69 @@ Files and folders (`/opt/<app>` is root:root 755):
 | env file | deploy user, 600 | systemd for the service; the deploy (sources it) | bootstrap |
 | `migrate.env` | root, 600 | systemd for the migrate and seed steps | bootstrap |
 | `release.env` | root, 644 | systemd for the service and the build steps | deploy user through `sudo tee` |
+| `samo.env` (and `.prev`) | root, 600 | systemd for the service | `step settings-*` (`samohost app settings`) |
 | `.gh-token` | deploy user, 600 | deploy user (git) | bootstrap |
 | `git-safe.conf` | deploy user, 644 | deploy user (git) | bootstrap |
 | `uploads/` | `<app>-run`, 750 | service | service |
 | step script | root, 755 | anyone | bootstrap |
+
+`samo.env` holds the app's SAMO platform settings (`SAMO_*` names, for
+example a mail token). The SAMO control server writes it with
+`samohost app settings set|unset <vm> <app>` (lines on stdin; `list` prints
+the names only, never values), through four exact sudo rules of the deploy
+user for `step settings-set`, `settings-unset`, `settings-restore` and
+`settings-names`. The step writes `samo.env.next` and renames it, keeps the
+previous file as `samo.env.prev`, and puts it back when the app is not
+healthy after the restart. The service unit loads it as an optional
+`EnvironmentFile=` and hides it from the process; the build steps cannot open
+it. Bootstrap never creates, changes or removes it. An app bootstrapped by an
+older samohost has no settings steps: run `app bootstrap` for it again once.
+If an older samohost runs `app bootstrap` for the app later, the app loses
+its settings at its next restart while `samo.env` stays on disk; run
+`app bootstrap` again with the newer samohost to load them again. The names
+samohost sets itself cannot be settings: `SAMO_RELEASE_*` (`release.env`,
+the release steps) and `SAMO_ENV` and `SAMO_BRANCH` (preview environments).
+
+Values. A value is 1 to 4096 characters from `A-Z a-z 0-9 . _ ~ + / = : @ , -`
+(base64url tokens and https addresses fit). Spaces, quotes, `#`, `$`,
+backslashes, newlines and non-ASCII bytes are refused when you run `set`
+(exit 2), and the server refuses them again. The rule behind this: systemd
+reads an `EnvironmentFile=` line without quotes, escapes or comments only
+when the value has none of those characters, and then the app receives the
+value byte for byte; a value it would change is never written. A CR at the
+end of an input line (CRLF input) is dropped. At most 32 settings and 16384
+bytes of input per call.
+
+Restart and restore. `set` and `unset` restart the app and wait up to 60
+seconds for its health URL. The wait ends at once when systemd gives up on
+the unit (it is `failed`, for example after its start limit) or restarts it
+on its own more than twice. When the app is not healthy, the previous file is
+put back and the app is started again with it (after `systemctl
+reset-failed`). The step script does all of this as root while it holds the
+app's lock, and a dropped operator connection does not stop it. Exit 4: the
+previous settings are back and the app is healthy. Exit 6: the app is down;
+the first line of the message names the commands to run. With
+`--no-restart` only the file is written: the app gets the change at its next
+restart, usually the next deploy, and then nothing checks it or puts the
+previous file back; a bad setting makes that deploy fail its health check,
+and the deploy's own rollback does not restore `samo.env`.
+
+`samo.env.prev` keeps the values from before the last change, including a
+token that was replaced, until the next change. It is root 600, readable by
+root only, and hidden from the app and the build steps like `samo.env`.
+
+Settings and deploys of the same app do not run at the same time: a deploy
+step started while a settings change runs is refused ("another step of app
+<app> is running"), and a settings change started while a deploy step runs is
+refused (exit 5). The lock covers one step, not a whole deploy: a settings
+change can still fall between two steps of a deploy. Whoever drives both (the
+SAMO control server) runs them one after the other for each app.
+
+Bootstrap stops (before it changes the unit) when `samo.env`, `.next` or
+`.prev` is a symbolic link, or is not a regular file owned by root with no
+access for group and others. samohost only ever writes them root 600, so this
+means a file left by an earlier deploy user in the old layout: look at it,
+remove it by hand, and run bootstrap again.
 
 Each step unit has the app unit's hardening (`NoNewPrivileges`,
 `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, the

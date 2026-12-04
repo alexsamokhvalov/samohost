@@ -41,7 +41,49 @@ describe("database backup rendering compatibility", () => {
     });
   }
 
-  test("split node without migrate has the 0a47e89 step script byte for byte", () => {
+  const noBackupStepScript = () => buildStepScript({
+    appName: "shop",
+    buildUser: "shop-build",
+    runUser: "shop-run",
+    appBase: "/opt/shop",
+    checkoutDir: "/opt/shop/app",
+    envFile: "/opt/shop/staging.env",
+    migrateEnvFile: "/opt/shop/migrate.env",
+    releaseEnvFile: "/opt/shop/release.env",
+    database: "shop",
+    tokenFile: "/opt/shop/.gh-token",
+    gitSafeConf: "/opt/shop/git-safe.conf",
+    buildCmd: "npm run build",
+    includeBackup: false,
+  });
+
+  /** The step script without what `samohost app settings` added to it. */
+  function withoutSettings(text: string): string {
+    const lines = text.split("\n");
+    const block = lines.findIndex((l) => l.startsWith("# Settings of the app (src/app/settings.ts)"));
+    const blockEnd = lines.findIndex((l, i) => i > block && l === "# End of the settings functions.");
+    const branches = lines.findIndex((l) => l === "  settings-set)");
+    const branchesEnd = lines.findIndex((l) => l === "  install)");
+    expect(block).toBeGreaterThan(0);
+    expect(blockEnd).toBeGreaterThan(block);
+    expect(branchesEnd).toBeGreaterThan(branches);
+    // The block ends with its end comment and a blank line.
+    expect(lines[blockEnd + 1]).toBe("");
+    const kept = [...lines.slice(0, block), ...lines.slice(blockEnd + 2, branches), ...lines.slice(branchesEnd)];
+    return kept
+      .filter((l) => !l.startsWith("SAMO_ENV="))
+      .join("\n")
+      .replaceAll("|settings-set|settings-unset|settings-restore|settings-names", "")
+      .replaceAll(" -/opt/shop/samo.env -/opt/shop/samo.env.next -/opt/shop/samo.env.prev", "");
+  }
+
+  test("split node without migrate: the build steps are the 0a47e89 step script byte for byte", () => {
+    expect(sha256(withoutSettings(noBackupStepScript()))).toBe(
+      "cd6e67eb158724007db8c441d7436dfdd905b92e6750f6560e7106728b6cdb39",
+    );
+  });
+
+  test("split node without migrate has the settings step script byte for byte", () => {
     expect(sha256(buildStepScript({
       appName: "shop",
       buildUser: "shop-build",
@@ -56,6 +98,6 @@ describe("database backup rendering compatibility", () => {
       gitSafeConf: "/opt/shop/git-safe.conf",
       buildCmd: "npm run build",
       includeBackup: false,
-    }))).toBe("cd6e67eb158724007db8c441d7436dfdd905b92e6750f6560e7106728b6cdb39");
+    }))).toBe("72c84407983f8bf8250e3eeb9d853f57a0c89d571f8bb3210d3eb88687c6a577");
   });
 });

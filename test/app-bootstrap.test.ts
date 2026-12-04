@@ -20,7 +20,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1503,5 +1503,172 @@ describe("buildHostBootstrapScript — static path (kind='static')", () => {
     );
     // 4. Script must remain valid bash.
     expect(bashSyntaxOk(script)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// samohost app settings: bootstrap loads and hides samo.env, never writes it
+// ---------------------------------------------------------------------------
+
+describe("buildHostBootstrapScript — settings file samo.env", () => {
+  /** The script without the body of the step script heredoc (written, not run). */
+  function withoutStepScript(script: string): string {
+    const lines = script.split("\n");
+    const start = lines.findIndex((l) => l.endsWith("<<'SAMOHOST_STEP_SCRIPT'"));
+    const end = lines.findIndex((l, i) => i > start && l === "SAMOHOST_STEP_SCRIPT");
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    return [...lines.slice(0, start + 1), ...lines.slice(end)].join("\n");
+  }
+
+  const cases: Array<[string, string]> = [
+    ["field-record", buildHostBootstrapScript(fieldRecord(), defaultOpts())],
+    ["demo-app", buildHostBootstrapScript(demoApp(), demoOpts())],
+  ];
+
+  for (const [name, script] of cases) {
+    test(`${name}: samo.env appears only in the unit's EnvironmentFile and InaccessiblePaths lines`, () => {
+      const outside = withoutStepScript(script);
+      const mentions = outside.split("\n").filter((l) => l.includes("samo.env") && !l.trimStart().startsWith("#"));
+      // The §5 guard's loop (it only looks), the unit's load line and its hidden paths.
+      expect(mentions).toHaveLength(3);
+      expect(mentions[0]).toBe(`  for _p in '/opt/${name}/samo.env' '/opt/${name}/samo.env.next' '/opt/${name}/samo.env.prev'; do`);
+      expect(mentions[1]).toBe(`EnvironmentFile=-/opt/${name}/samo.env`);
+      expect(mentions[2]).toStartWith("InaccessiblePaths=");
+      expect(mentions[2]).toContain(`-/opt/${name}/samo.env -/opt/${name}/samo.env.next -/opt/${name}/samo.env.prev`);
+      // No line of bootstrap writes, moves or removes a samo.env path.
+      expect(outside.split("\n").filter((l) => !/^(EnvironmentFile|InaccessiblePaths)=/.test(l)).join("\n")).not.toMatch(
+        /samo\.env[^\n]*(>|mv|rm|tee)/,
+      );
+      expect(outside).not.toContain("SAMO_ENV");
+    });
+
+    test(`${name}: the settings code is only in the step script, which bootstrap writes but does not run`, () => {
+      const lines = script.split("\n");
+      const start = lines.findIndex((l) => l.endsWith("<<'SAMOHOST_STEP_SCRIPT'"));
+      const end = lines.findIndex((l, i) => i > start && l === "SAMOHOST_STEP_SCRIPT");
+      const body = lines.slice(start + 1, end).join("\n");
+      expect(body).toContain(`SAMO_ENV='/opt/${name}/samo.env'`);
+      expect(body).toContain("  settings-set)");
+      // The heredoc is quoted: nothing in the body is expanded or run by bootstrap.
+      expect(lines[start]).toMatch(/<<'SAMOHOST_STEP_SCRIPT'$/);
+    });
+  }
+
+  /** The §5 guard for samo.env*, as rendered for field-record, with its paths moved to `base`. */
+  function samoEnvGuard(base: string): string {
+    const lines = buildHostBootstrapScript(fieldRecord(), defaultOpts()).split("\n");
+    const start = lines.indexOf("  # samohost app settings: systemd loads samo.env as root at every start. Refuse");
+    const loop = lines.findIndex((l, i) => i > start && l.startsWith("  for _p in '/opt/field-record/samo.env'"));
+    const end = lines.findIndex((l, i) => i > loop && l === "  done");
+    expect(start).toBeGreaterThan(0);
+    expect(loop).toBe(start + 2);
+    return lines.slice(start, end + 1).join("\n").replaceAll("/opt/field-record", base);
+  }
+
+  /** Run the guard with `stat -c '%u %a'` answered from <dir>/stat-<name> (default: "0 600"). */
+  function runGuard(setup: (base: string, dir: string) => void) {
+    const dir = mkdtempSync(join(tmpdir(), "samohost-samoenv-guard-"));
+    try {
+      const base = join(dir, "opt-app");
+      const bin = join(dir, "bin");
+      mkdirSync(base);
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "stat"),
+        `#!/usr/bin/env bash\nf="\${@: -1}"; s=${JSON.stringify(dir)}/stat-$(basename "$f"); if [[ -f "$s" ]]; then cat "$s"; else echo "0 600"; fi\n`,
+      );
+      chmodSync(join(bin, "stat"), 0o755);
+      setup(base, dir);
+      const res = spawnSync("bash", ["-c", `set -euo pipefail\n${samoEnvGuard(base)}\necho GUARD-PASSED`], {
+        encoding: "utf8",
+        env: { PATH: `${bin}:/usr/bin:/bin` },
+      });
+      return { status: res.status, stdout: res.stdout, stderr: res.stderr, base };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("§5 guard: split branch only, after the app base is root's, before anything follows a name in it", () => {
+    const lines = buildHostBootstrapScript(fieldRecord(), defaultOpts()).split("\n");
+    const split = lines.indexOf(`if [[ "$SAMOHOST_DB_LAYOUT" == split ]]; then`);
+    const chown = lines.indexOf("  chown -h root:root '/opt/field-record'");
+    const guard = lines.indexOf("  # samohost app settings: systemd loads samo.env as root at every start. Refuse");
+    const releaseEnv = lines.findIndex((l) => l.startsWith("  if [[ -L '/opt/field-record/release.env' ]]"));
+    expect(split).toBeGreaterThan(0);
+    expect(chown).toBeGreaterThan(split);
+    expect(guard).toBeGreaterThan(chown);
+    expect(releaseEnv).toBeGreaterThan(guard);
+    // The guard only looks: no write, move, removal, owner or mode change.
+    expect(samoEnvGuard("/opt/field-record")).not.toMatch(/\b(rm|mv|cp|tee|chown|chmod|install|ln)\b|>(?!&2)/);
+  });
+
+  test("§5 guard: no samo.env, or root-owned files without group and other access: bootstrap goes on", () => {
+    expect(runGuard(() => {}).stdout).toBe("GUARD-PASSED\n");
+    for (const mode of ["600", "400", "700"]) {
+      const res = runGuard((base, dir) => {
+        for (const f of ["samo.env", "samo.env.prev", "samo.env.next"]) {
+          writeFileSync(join(base, f), "SAMO_A=1\n");
+          writeFileSync(join(dir, `stat-${f}`), `0 ${mode}\n`);
+        }
+      });
+      expect(res.status, `${mode}: ${res.stderr}`).toBe(0);
+      expect(res.stdout).toBe("GUARD-PASSED\n");
+    }
+  });
+
+  test("§5 guard: a symbolic link at samo.env, .next or .prev stops bootstrap with the path and what to do; the link is kept", () => {
+    for (const f of ["samo.env", "samo.env.next", "samo.env.prev"]) {
+      let kept = "";
+      const res = runGuard((base, dir) => {
+        writeFileSync(join(dir, "other-migrate.env"), "DATABASE_URL=x\n");
+        symlinkSync(join(dir, "other-migrate.env"), join(base, f));
+        kept = join(base, f);
+      });
+      expect(res.status, f).toBe(1);
+      expect(res.stdout, f).toBe("");
+      expect(res.stderr, f).toBe(`ERROR: ${kept} is a symbolic link; look at it, remove it by hand, then run bootstrap again\n`);
+    }
+    // A dangling link too.
+    const dangling = runGuard((base) => symlinkSync("/nonexistent/x", join(base, "samo.env")));
+    expect(dangling.status).toBe(1);
+  });
+
+  test("§5 guard: samo.env, .next or .prev not a root-owned regular file without group and other access stops bootstrap", () => {
+    const cases: Array<[string, string, string]> = [
+      ["samo.env", "1001 600", "owned by the former deploy user"],
+      ["samo.env", "0 640", "group can read"],
+      ["samo.env", "0 604", "others can read"],
+      ["samo.env", "0 4600", "setuid bit and 600 is accepted"],
+      ["samo.env.prev", "1001 600", "a .prev left by the deploy user"],
+      ["samo.env.next", "0 644", "a .next readable by all"],
+    ];
+    for (const [f, stat, why] of cases) {
+      const res = runGuard((base, dir) => {
+        writeFileSync(join(base, f), "SAMO_A=1\n");
+        writeFileSync(join(dir, `stat-${f}`), `${stat}\n`);
+      });
+      if (stat === "0 4600") {
+        expect(res.status, why).toBe(0);
+        continue;
+      }
+      expect(res.status, why).toBe(1);
+      expect(res.stderr, why).toContain(
+        `/${f} is not a regular file owned by root with no access for group and others; look at it, remove it by hand, then run bootstrap again`,
+      );
+    }
+    const folder = runGuard((base) => mkdirSync(join(base, "samo.env")));
+    expect(folder.status).toBe(1);
+    expect(folder.stderr).toContain("/samo.env is not a regular file owned by root");
+  });
+
+  test("the four settings sudo rules are in the split sudoers only, each once", () => {
+    const script = buildHostBootstrapScript(fieldRecord(), defaultOpts());
+    for (const step of ["settings-set", "settings-unset", "settings-restore", "settings-names"]) {
+      const rule = `agent ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/field-record/step ${step}`;
+      expect(script.split("\n").filter((l) => l === rule)).toHaveLength(1);
+    }
+    expect(script.split("\n").filter((l) => /NOPASSWD: .*settings-/.test(l))).toHaveLength(4);
   });
 });
