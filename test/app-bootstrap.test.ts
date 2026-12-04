@@ -178,6 +178,22 @@ describe("buildHostBootstrapScript — bash syntax", () => {
   });
 });
 
+describe("buildHostBootstrapScript — one-line command refusals", () => {
+  test("refuses healthUrl containing LF or CR, but accepts a normal URL", () => {
+    for (const newline of ["\n", "\r"]) {
+      expect(() => buildHostBootstrapScript(
+        fieldRecord({ healthUrl: `http://localhost:3000/health${newline}check` }),
+        defaultOpts(),
+      )).toThrow("healthUrl must be one line: it is written into the root-owned step script");
+    }
+
+    expect(() => buildHostBootstrapScript(
+      fieldRecord({ healthUrl: "http://localhost:3000/health" }),
+      defaultOpts(),
+    )).not.toThrow();
+  });
+});
+
 // ---------------------------------------------------------------------------
 // REGRESSION: fresh-VM `bash -s` delivery — §0 `read` must NOT steal the script
 //

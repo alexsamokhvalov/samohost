@@ -404,6 +404,33 @@ async function run(input: Partial<AppSettingsInput>, remote: RemoteScriptRunner,
 const OK = "SAMOHOST_SETTINGS_NAMES=SAMO_PLATFORM_URL,SAMO_TEST_VALUE\nSAMOHOST_SETTINGS_CHANGED=2\nSAMOHOST_SETTINGS_HEALTH=ok\n";
 
 describe("runAppSettings", () => {
+  test("accepts exactly 16384 input bytes intact, but refuses 16385 without exposing a value", async () => {
+    const first = [
+      `SAMO_A=${"a".repeat(4096)}\n`,
+      `SAMO_B=${"b".repeat(4096)}\n`,
+      `SAMO_C=${"c".repeat(4096)}\n`,
+    ].join("");
+    const last = `SAMO_LAST=${"z".repeat(16384 - first.length - "SAMO_LAST=\n".length)}\n`;
+    const atLimit = first + last;
+    expect(Buffer.byteLength(atLimit, "utf8")).toBe(16384);
+
+    const accepted = fakeRemote(0, OK);
+    const acceptedResult = await run({ payload: atLimit }, accepted.remote);
+    expect(acceptedResult.code).toBe(0);
+    expect(accepted.calls).toHaveLength(1);
+    const encoded = accepted.calls[0]!.script.match(/^P='([^']+)'$/m)?.[1];
+    expect(encoded).toBeDefined();
+    const body = Buffer.from(encoded!, "base64").toString("utf8");
+    expect(body).toBe(`${SETTINGS_RESTART_HEADER}\n${atLimit}`);
+    expect(body).toEndWith(last);
+
+    const tooLargeValue = "private-value-" + "x".repeat(16385 - "SAMO_TOO_BIG=".length - "private-value-".length);
+    const refused = await run({ payload: `SAMO_TOO_BIG=${tooLargeValue}` }, fakeRemote(0, OK).remote);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toEqual(["error: input is larger than 16384 bytes"]);
+    expect(refused.err.join("\n")).not.toContain(tooLargeValue);
+  });
+
   test("--json shape is exact; names only", async () => {
     const r = fakeRemote(0, OK);
     const res = await run({ payload: `SAMO_TEST_VALUE=${SECRET}\nSAMO_PLATFORM_URL=https://example.org\n` }, r.remote, true);

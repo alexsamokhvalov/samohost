@@ -735,6 +735,22 @@ and the deploy's own rollback does not restore `samo.env`.
 token that was replaced, until the next change. It is root 600, readable by
 root only, and hidden from the app and the build steps like `samo.env`.
 
+If the command is interrupted. The change is carried out by one step on the
+server, and that step finishes on its own even when the operator connection
+drops. Afterwards, use `samohost app settings list <vm> <app>` and the app's
+health to see the result. After a successful change, `samo.env.prev` contains
+the values before that change; after an automatic rollback, it contains the
+values that failed (the file that was just replaced), not a known-good copy.
+It is root-only, so do not copy it back. After exit 6, first try
+`samohost app settings unset <vm> <app> <NAME>` for the setting changed last,
+or `samohost app settings set <vm> <app>` with a good value; both restart the
+app and wait for health. The exit-6 message also names `sudo systemctl
+reset-failed <app>`, `sudo systemctl restart <app>`, and `journalctl -u <app>
+-n 50`, but those commands do not fix a bad restored file, for example after
+an earlier `set --no-restart`; use `unset` or a good `set` in that case. A
+deploy started while a settings change is running is refused because the app
+lock is held; wait for the settings change to finish and run the deploy again.
+
 Settings and deploys of the same app do not run at the same time: a deploy
 step started while a settings change runs is refused ("another step of app
 <app> is running"), and a settings change started while a deploy step runs is
