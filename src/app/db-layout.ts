@@ -50,6 +50,12 @@ export function releaseEnvFileOf(envFile: string): string {
   return path;
 }
 
+/** Path of the root-owned SAMO platform settings file for an app base. */
+export function samoEnvFileOf(appBase: string): string {
+  if (!appBase.startsWith("/")) throw new Error(`app base must be absolute: ${JSON.stringify(appBase)}`);
+  return `${appBase}/samo.env`;
+}
+
 /**
  * Names of the variables that hold database addresses for this app: they are
  * kept out of the environment of `npm ci` and the build in the split layout.
@@ -72,7 +78,7 @@ export function databaseUrlVarsOf(app: {
 }
 
 /** Names in the app base directory that bootstrap and deploy use themselves. */
-const RESERVED_IN_APP_BASE = new Set(["migrate.env", "release.env", "git-safe.conf", ".gh-token", "uploads"]);
+const RESERVED_IN_APP_BASE = new Set(["migrate.env", "release.env", "samo.env", "samo.env.next", "samo.env.prev", "git-safe.conf", ".gh-token", "uploads"]);
 
 /**
  * Split layout: bootstrap makes the app base directory root-owned, and

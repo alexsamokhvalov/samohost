@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildStepScript, buildStepScriptPath, type BuildStepParams } from "../src/app/build-steps.ts";
+import { BUILD_STEP_NAMES, SETTINGS_HEALTH_WAIT_SEC, SETTINGS_RESTART_HEADER, SETTINGS_STEP_NAMES, buildStepScript, buildStepScriptPath, type BuildStepParams } from "../src/app/build-steps.ts";
 
 const PARAMS: BuildStepParams = {
   appName: "shop",
@@ -66,10 +66,38 @@ function sandbox(params: Partial<BuildStepParams> = {}, edits: Array<[string, st
   // flock: held when <dir>/locked exists.
   stub(bin, "flock", `if [[ -e ${JSON.stringify(join(dir, "locked"))} ]]; then exit 1; fi`, log);
   // systemctl is-active <unit>: the content of <dir>/state-<unit>, else inactive.
-  stub(bin, "systemctl", `f=${JSON.stringify(dir)}/state-$2; if [[ -f "$f" ]]; then cat "$f"; [[ "$(cat "$f")" == active ]] && exit 0; exit 3; fi; echo inactive; exit 3`, log);
+  // systemctl for the settings steps (restart, reset-failed, is-failed, show):
+  // restart is counted in <dir>/restarts and writes "restart" into its fd 9 (the
+  // step's lock file while the step holds it); it fails with <dir>/restart-fails,
+  // only the first time with restart-fails-once, and while <dir>/start-limited
+  // exists (reset-failed removes it, as systemd's start limit). hup-on-restart
+  // sends HUP and PIPE to the step first. While samo.env holds SAMO_FAIL_START=1:
+  // is-failed is true with <dir>/crash-fast (systemd gave up), and NRestarts grows
+  // by one per look with <dir>/crash-loop.
+  const sd = JSON.stringify(dir);
+  const failStart = `grep -qx SAMO_FAIL_START=1 ${JSON.stringify(join(base, "samo.env"))} 2>/dev/null`;
+  stub(bin, "systemctl", [
+    `d=${sd}`,
+    'case "$1" in',
+    "  restart)",
+    '    n=$(( $(cat "$d/restarts" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/restarts"',
+    "    { echo restart >&9; } 2>/dev/null || true",
+    '    if [[ -e "$d/hup-on-restart" ]]; then kill -HUP $PPID; kill -PIPE $PPID; fi',
+    '    if [[ -e "$d/restart-fails" || -e "$d/start-limited" ]]; then exit 1; fi',
+    '    if [[ -e "$d/restart-fails-once" && "$n" == 1 ]]; then exit 1; fi',
+    "    exit 0 ;;",
+    '  reset-failed) rm -f "$d/start-limited"; exit 0 ;;',
+    `  is-failed) if [[ -e "$d/crash-fast" ]] && ${failStart}; then exit 0; fi; exit 1 ;;`,
+    `  show) n=$(cat "$d/nrestarts" 2>/dev/null || echo 0); if [[ -e "$d/crash-loop" ]] && ${failStart}; then n=$((n + 1)); echo "$n" > "$d/nrestarts"; fi; echo "$n"; exit 0 ;;`,
+    "esac",
+    `f=${sd}/state-$2; if [[ -f "$f" ]]; then cat "$f"; [[ "$(cat "$f")" == active ]] && exit 0; exit 3; fi; echo inactive; exit 3`,
+  ].join("\n"), log);
   stub(bin, "pg_dump", `if [[ -e ${JSON.stringify(join(dir, "fail-pg-dump"))} ]]; then exit 1; fi; printf 'dump-data'`, log);
   stub(bin, "psql", `if [[ -e ${JSON.stringify(join(dir, "fail-psql"))} ]]; then exit 1; fi; cat ${JSON.stringify(join(dir, "db-bytes"))}`, log);
   writeFileSync(join(dir, "db-bytes"), "1024\n");
+  // curl (settings health check): 500 while samo.env holds SAMO_FAIL_START=1, else 200;
+  // writes "curl" into its fd 9 (the step's lock file while the step holds it).
+  stub(bin, "curl", `{ echo curl >&9; } 2>/dev/null || true; if grep -qx SAMO_FAIL_START=1 ${JSON.stringify(join(base, "samo.env"))} 2>/dev/null; then printf 500; else printf 200; fi`, log);
   stub(bin, "df", `printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/test 999999999 1 '; cat ${JSON.stringify(join(dir, "free-kb"))}; printf ' 1%% /\\n'`, log);
   writeFileSync(join(dir, "free-kb"), "999999999\n");
   // GNU cp options on macOS: drop --preserve=timestamps and --, copy with -RP.
@@ -96,8 +124,9 @@ function sandbox(params: Partial<BuildStepParams> = {}, edits: Array<[string, st
   writeFileSync(script, edited);
   chmodSync(script, 0o755);
   const step = (...args: string[]) => spawnSync("bash", [script, ...args], { encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin` } });
+  const stepInput = (input: string, ...args: string[]) => spawnSync("bash", [script, ...args], { input, encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin` } });
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
-  return { dir, base, step, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, base, step, stepInput, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 describe("step script: rendered", () => {
@@ -275,7 +304,7 @@ describe("step script: rendered", () => {
       expect(text).toContain(line);
     }
     expect(text).toContain(
-      "HIDDEN='-/opt/shop/staging.env -/opt/shop/migrate.env -/opt/shop/.gh-token -/opt/shop/git-safe.conf -/opt/shop/app/.git -/opt/shop/releases'",
+      "HIDDEN='-/opt/shop/staging.env -/opt/shop/migrate.env -/opt/shop/.gh-token -/opt/shop/git-safe.conf -/opt/shop/samo.env -/opt/shop/samo.env.next -/opt/shop/samo.env.prev -/opt/shop/app/.git -/opt/shop/releases'",
     );
   });
 
@@ -546,7 +575,7 @@ describe("step script: executed", () => {
       expect(dest).toMatch(new RegExp(`^${s.base}/releases/[0-9TZ]+-[0-9]+\\.tmp$`));
       expect(line).toContain("-p PrivateNetwork=yes");
       expect(line).toContain("-p IPAddressDeny=any");
-      expect(line).toContain(`InaccessiblePaths=-${s.base}/staging.env -${s.base}/migrate.env -${s.base}/.gh-token -${s.base}/git-safe.conf -${s.base}/app/.git `);
+      expect(line).toContain(`InaccessiblePaths=-${s.base}/staging.env -${s.base}/migrate.env -${s.base}/.gh-token -${s.base}/git-safe.conf -${s.base}/samo.env -${s.base}/samo.env.next -${s.base}/samo.env.prev -${s.base}/app/.git `);
       expect(line).not.toContain("EnvironmentFile");
       const giveDest = calls.indexOf(`chown shop-build:shop-build ${dest}`);
       const takeDest = calls.indexOf(`chown root:root ${dest}`);
@@ -701,4 +730,629 @@ describe("step script: executed", () => {
       s.cleanup();
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// samohost app settings: the four settings steps of the step script
+// (src/app/settings.ts). They write /opt/<app>/samo.env, root:root 600.
+// ---------------------------------------------------------------------------
+
+describe("step script: settings steps (samo.env)", () => {
+  const text = buildStepScript(PARAMS);
+  const SECRET = "abc123";
+  const mode = (path: string) => statSync(path).mode & 0o777;
+
+  /** Everything a settings run left where a value must not appear. */
+  function expectNoValue(s: ReturnType<typeof sandbox>, res: { stdout: string; stderr: string }, value = SECRET) {
+    expect(res.stdout).not.toContain(value);
+    expect(res.stderr).not.toContain(value);
+    expect(s.calls()).not.toContain(value);
+  }
+
+  test("the step names: the build steps are unchanged; four settings steps are accepted besides them", () => {
+    expect([...BUILD_STEP_NAMES]).toEqual(["install", "build", "backup", "migrate", "seed", "release", "rollback", "cleanup"]);
+    expect([...SETTINGS_STEP_NAMES]).toEqual(["settings-set", "settings-unset", "settings-restore", "settings-names"]);
+    expect(text).toContain('case "$1" in install|build|backup|migrate|seed|release|rollback|cleanup|settings-set|settings-unset|settings-restore|settings-names) ;; *)');
+    const s = sandbox();
+    try {
+      expect(s.step("unknown").status).toBe(2);
+      expect(s.step("settings").status).toBe(2);
+      expect(s.step("settings-restore", "../other").status).toBe(2);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("production renders the file path of this app, root:root 600 and the rename from .next", () => {
+    expect(text).toContain("SAMO_ENV='/opt/shop/samo.env'");
+    expect(text).toContain('chown root:root "$next"');
+    expect(text).toContain('chmod 600 "$next"');
+    expect(text).toContain('mv -fT -- "$next" "$SAMO_ENV"');
+    expect(text).toContain('chown root:root "$SAMO_ENV.prev"');
+    expect(text).toContain("umask 077");
+    expect(text).not.toContain("set -x");
+    // Every samo.env path in the script is this app's.
+    for (const m of text.matchAll(/[^\s'"]*samo\.env[^\s'"]*/g)) {
+      expect(m[0]).toMatch(/^-?\/opt\/shop\/samo\.env(\.next|\.prev)?$/);
+    }
+  });
+
+  test("set merges: other lines kept, given names added or replaced, sorted; .prev is the file before", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_B=2\nSAMO_A=1\n", { mode: 0o600 });
+      const res = s.stepInput(`SAMO_C=${SECRET}\nSAMO_B=3\n`, "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(readFileSync(env, "utf8")).toBe(`SAMO_A=1\nSAMO_B=3\nSAMO_C=${SECRET}\n`);
+      expect(readFileSync(`${env}.prev`, "utf8")).toBe("SAMO_B=2\nSAMO_A=1\n");
+      expect(res.stdout).toBe("SAMOHOST_SETTINGS_NAMES=SAMO_A,SAMO_B,SAMO_C\nSAMOHOST_SETTINGS_CHANGED=2\nSAMOHOST_SETTINGS_HEALTH=skipped\n");
+      expectNoValue(s, res);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("the write is atomic: .next (mode 600, root:root) renamed onto samo.env; nothing left behind", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      const res = s.stepInput(`SAMO_TEST_VALUE=${SECRET}\n`, "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(mode(env)).toBe(0o600);
+      expect(existsSync(`${env}.next`)).toBe(false);
+      // No file before: no .prev.
+      expect(existsSync(`${env}.prev`)).toBe(false);
+      const calls = s.calls();
+      const chown = calls.indexOf(`chown root:root ${env}.next`);
+      const rename = calls.indexOf(`mv -fT -- ${env}.next ${env}`);
+      expect(chown).toBeGreaterThanOrEqual(0);
+      expect(rename).toBeGreaterThan(chown);
+      // A second change keeps a .prev copy, also 600 and root:root.
+      const again = s.stepInput("SAMO_OTHER=x\n", "settings-set");
+      expect(again.status, again.stderr).toBe(0);
+      expect(mode(`${env}.prev`)).toBe(0o600);
+      expect(s.calls()).toContain(`chown root:root ${env}.prev`);
+      expect(readFileSync(`${env}.prev`, "utf8")).toBe(`SAMO_TEST_VALUE=${SECRET}\n`);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("a stray .next or .prev is replaced, not written through", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      const elsewhere = join(s.dir, "elsewhere");
+      writeFileSync(elsewhere, "keep\n");
+      writeFileSync(env, "SAMO_A=1\n");
+      symlinkSync(elsewhere, `${env}.next`);
+      symlinkSync(elsewhere, `${env}.prev`);
+      const res = s.stepInput("SAMO_B=2\n", "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(readFileSync(elsewhere, "utf8")).toBe("keep\n");
+      expect(lstatSync(`${env}.prev`).isSymbolicLink()).toBe(false);
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\nSAMO_B=2\n");
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("the server checks every line again: names, values, duplicates, count, size; nothing is written", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n");
+      const refused: Array<[string, string]> = [
+        ["OTHER=1\n", "line 1 refused"],
+        ["NODE_OPTIONS=--require=/tmp/x\n", "line 1 refused"],
+        ["samo_a=1\n", "line 1 refused"],
+        [`SAMO_A=x ${SECRET}\n`, "line 1 refused"],
+        [`SAMO_A=x"${SECRET}\n`, "line 1 refused"],
+        [`SAMO_A=$${SECRET}\n`, "line 1 refused"],
+        [`SAMO_A=${SECRET}\\n\n`, "line 1 refused"],
+        [`SAMO_OK=1\nSAMO_A\n`, "line 2 refused"],
+        [`SAMO_A=1\n\nSAMO_A=${SECRET}\n`, "line 3 refused"],
+        [`SAMO_A=${"x".repeat(4097)}\n`, "line 1 refused"],
+        [`SAMO_${"A".repeat(61)}=1\n`, "line 1 refused"],
+        [Array.from({ length: 33 }, (_, i) => `SAMO_${i}=x`).join("\n"), "line 33 refused"],
+        ["\n\r\n", "no settings given"],
+        [`SAMO_A=${"x".repeat(16384)}`, "input too large"],
+      ];
+      for (const [input, message] of refused) {
+        const res = s.stepInput(input, "settings-set");
+        expect(res.status, input.slice(0, 40)).toBe(65);
+        expect(res.stderr).toBe(`samohost-settings: ${message}\n`);
+        expect(res.stdout).toBe("");
+        expectNoValue(s, res);
+        expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+        expect(existsSync(`${env}.prev`)).toBe(false);
+      }
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("the server refuses the reserved names for set and unset; a similar name next to each is accepted", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      const cases: Array<[refused: string, accepted: string]> = [
+        ["SAMO_RELEASE_TAG", "SAMO_RELEASE"],
+        ["SAMO_RELEASE_SHA", "SAMO_RELEASES"],
+        ["SAMO_RELEASE_X", "SAMO_X_RELEASE_TAG"],
+        ["SAMO_ENV", "SAMO_ENV_NAME"],
+        ["SAMO_BRANCH", "SAMO_BRANCHES"],
+      ];
+      for (const [refused, accepted] of cases) {
+        writeFileSync(env, "SAMO_A=1\n");
+        const set = s.stepInput(`SAMO_OK=1\n${refused}=${SECRET}\n`, "settings-set");
+        expect(set.status, refused).toBe(65);
+        expect(set.stderr).toBe(`samohost-settings: line 2 refused: ${refused} is reserved\n`);
+        expectNoValue(s, set);
+        const unset = s.stepInput(`${refused}\n`, "settings-unset");
+        expect(unset.status, refused).toBe(65);
+        expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+        const ok = s.stepInput(`${accepted}=${SECRET}\n`, "settings-set");
+        expect(ok.status, `${accepted}: ${ok.stderr}`).toBe(0);
+        expect(readFileSync(env, "utf8")).toBe(`SAMO_A=1\n${accepted}=${SECRET}\n`);
+        const gone = s.stepInput(`${accepted}\n`, "settings-unset");
+        expect(gone.status, gone.stderr).toBe(0);
+        expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+      }
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("accepted: a 4096-character value, CRLF line ends, empty lines, 32 settings", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      const long = "a".repeat(4096);
+      const res = s.stepInput(`\r\nSAMO_LONG=${long}\r\n\nSAMO_URL=https://example.org/x/a=b,c@d:1~2+3_-.\r\n`, "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(readFileSync(env, "utf8")).toBe(`SAMO_LONG=${long}\nSAMO_URL=https://example.org/x/a=b,c@d:1~2+3_-.\n`);
+      const many = s.stepInput(Array.from({ length: 32 }, (_, i) => `SAMO_N${i}=x`).join("\n"), "settings-set");
+      expect(many.status, many.stderr).toBe(0);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("unset removes the given names, counts real removals, and an empty result leaves an empty 600 file", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, `SAMO_A=1\nSAMO_B=${SECRET}\n`, { mode: 0o600 });
+      const one = s.stepInput("SAMO_A\nSAMO_UNKNOWN\n", "settings-unset");
+      expect(one.status, one.stderr).toBe(0);
+      expect(one.stdout).toBe("SAMOHOST_SETTINGS_NAMES=SAMO_B\nSAMOHOST_SETTINGS_CHANGED=1\nSAMOHOST_SETTINGS_HEALTH=skipped\n");
+      expect(readFileSync(env, "utf8")).toBe(`SAMO_B=${SECRET}\n`);
+      expectNoValue(s, one);
+      const all = s.stepInput("SAMO_B\n", "settings-unset");
+      expect(all.status, all.stderr).toBe(0);
+      expect(all.stdout).toBe("SAMOHOST_SETTINGS_NAMES=\nSAMOHOST_SETTINGS_CHANGED=1\nSAMOHOST_SETTINGS_HEALTH=skipped\n");
+      expect(readFileSync(env, "utf8")).toBe("");
+      expect(mode(env)).toBe(0o600);
+      expect(s.stepInput("SAMO_B=1\n", "settings-unset").status).toBe(65);
+      expect(s.stepInput("OTHER\n", "settings-unset").status).toBe(65);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("restore puts .prev back; without .prev it removes the file", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+      expect(s.stepInput("SAMO_A=2\n", "settings-set").status).toBe(0);
+      const back = s.step("settings-restore");
+      expect(back.status, back.stderr).toBe(0);
+      expect(back.stdout).toBe("SAMOHOST_SETTINGS_RESTORED=1\n");
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+      expect(existsSync(`${env}.prev`)).toBe(false);
+      expect(s.calls()).toContain(`mv -fT -- ${env}.prev ${env}`);
+      // The first file ever, then restore: no file again.
+      rmSync(env);
+      expect(s.stepInput("SAMO_A=3\n", "settings-set").status).toBe(0);
+      expect(s.step("settings-restore").status).toBe(0);
+      expect(existsSync(env)).toBe(false);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("names prints names only, empty without a file", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      expect(s.step("settings-names").stdout).toBe("SAMOHOST_SETTINGS_NAMES=\n");
+      writeFileSync(env, `SAMO_A=${SECRET}\nSAMO_B=x\n`);
+      const res = s.step("settings-names");
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout).toBe("SAMOHOST_SETTINGS_NAMES=SAMO_A,SAMO_B\n");
+      expectNoValue(s, res);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("a symbolic link or a folder at samo.env is refused by every settings step (exit 66)", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      const target = join(s.dir, "target");
+      writeFileSync(target, "ROOT_ONLY=1\n");
+      symlinkSync(target, env);
+      const runs = [
+        s.stepInput("SAMO_A=1\n", "settings-set"),
+        s.stepInput("SAMO_A\n", "settings-unset"),
+        s.step("settings-restore"),
+        s.step("settings-names"),
+      ];
+      for (const res of runs) {
+        expect(res.status).toBe(66);
+        expect(res.stderr).toBe(`samohost-settings: ${env} is not a regular file; refusing\n`);
+        expect(res.stdout).not.toContain("ROOT_ONLY");
+      }
+      expect(readFileSync(target, "utf8")).toBe("ROOT_ONLY=1\n");
+      expect(lstatSync(env).isSymbolicLink()).toBe(true);
+      rmSync(env);
+      mkdirSync(env);
+      expect(s.stepInput("SAMO_A=1\n", "settings-set").status).toBe(66);
+      // restore refuses a .prev that is a link, too.
+      rmSync(env, { recursive: true });
+      symlinkSync(target, `${env}.prev`);
+      expect(s.step("settings-restore").status).toBe(66);
+      expect(existsSync(env)).toBe(false);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("every settings step takes the app's lock and waits for no build unit", () => {
+    const s = sandbox();
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n");
+      writeFileSync(join(s.dir, "locked"), "");
+      for (const res of [
+        s.stepInput("SAMO_A=2\n", "settings-set"),
+        s.stepInput("SAMO_A\n", "settings-unset"),
+        s.step("settings-restore"),
+        s.step("settings-names"),
+      ]) {
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("another step of app shop is running");
+      }
+      expect(s.calls()).toContain(`flock -n 9`);
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+      rmSync(join(s.dir, "locked"));
+      writeFileSync(join(s.dir, "state-samohost-shop-build"), "active");
+      const busy = s.stepInput("SAMO_A=2\n", "settings-set");
+      expect(busy.status).toBe(1);
+      expect(busy.stderr).toContain("samohost-shop-build is active; refusing to run settings-set");
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("another app's samo.env next to this app is never touched", () => {
+    const s = sandbox();
+    try {
+      const other = join(s.dir, "opt-other");
+      mkdirSync(other);
+      writeFileSync(join(other, "samo.env"), "SAMO_OTHER=1\n");
+      writeFileSync(join(other, "samo.env.prev"), "SAMO_OTHER=0\n");
+      expect(s.stepInput("SAMO_A=1\n", "settings-set").status).toBe(0);
+      expect(s.stepInput("SAMO_A\n", "settings-unset").status).toBe(0);
+      expect(s.step("settings-restore").status).toBe(0);
+      expect(s.step("settings-restore", join(other, "samo.env")).status).toBe(2);
+      expect(readFileSync(join(other, "samo.env"), "utf8")).toBe("SAMO_OTHER=1\n");
+      expect(readFileSync(join(other, "samo.env.prev"), "utf8")).toBe("SAMO_OTHER=0\n");
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  test("the build units cannot open samo.env, .next or .prev (HIDDEN and HIDDEN_COPY)", () => {
+    for (const name of ["HIDDEN", "HIDDEN_COPY"]) {
+      const line = text.split("\n").find((l) => l.startsWith(`${name}=`)) ?? "";
+      expect(line).toContain("-/opt/shop/samo.env -/opt/shop/samo.env.next -/opt/shop/samo.env.prev");
+    }
+    // The build units load release.env and migrate.env only, never samo.env.
+    expect(text.split("\n").filter((l) => l.includes("EnvironmentFile") && l.includes("SAMO_ENV"))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// settings-set and settings-unset with the restart header: the step restarts
+// the app, waits for its health and restores the previous file itself, as
+// root, while it holds the app's lock; it prints only when all of that is done.
+// ---------------------------------------------------------------------------
+
+describe("step script: settings restart, health and restore under the lock", () => {
+  const UNIT_PARAMS = { serviceUnit: "shop", healthUrl: "http://127.0.0.1:3000/healthz" };
+  const FAST: Array<[string, string]> = [["SETTINGS_HEALTH_WAIT_SEC=60", "SETTINGS_HEALTH_WAIT_SEC=2"]];
+  const HEADER = `${SETTINGS_RESTART_HEADER}\n`;
+  const SECRET = "abc123";
+  const restarts = (s: ReturnType<typeof sandbox>) => {
+    const f = join(s.dir, "restarts");
+    return existsSync(f) ? Number(readFileSync(f, "utf8").trim()) : 0;
+  };
+  const lockFile = (s: ReturnType<typeof sandbox>) => join(s.dir, "run-samohost", "shop.lock");
+  const text = buildStepScript({ ...PARAMS, ...UNIT_PARAMS });
+  /** Lines of a function of the rendered script, from its first line to its closing brace. */
+  const fn = (name: string) => {
+    const lines = text.split("\n");
+    const start = lines.indexOf(`${name}() {`) >= 0 ? lines.indexOf(`${name}() {`) : lines.findIndex((l) => l.startsWith(`${name}() {`));
+    const end = lines.findIndex((l, i) => i > start && l === "}");
+    expect(start).toBeGreaterThan(0);
+    return lines.slice(start, end + 1);
+  };
+
+  test("production renders the unit, the health URL and a 60 s wait; the header is not a SAMO_* name", () => {
+    expect(text).toContain("SERVICE_UNIT='shop'");
+    expect(text).toContain("HEALTH_URL='http://127.0.0.1:3000/healthz'");
+    expect(text).toContain(`SETTINGS_HEALTH_WAIT_SEC=${SETTINGS_HEALTH_WAIT_SEC}`);
+    expect(SETTINGS_HEALTH_WAIT_SEC).toBe(60);
+    expect(text).toContain('/usr/bin/systemctl restart "$SERVICE_UNIT" >/dev/null 2>&1');
+    expect(SETTINGS_RESTART_HEADER).toBe("SAMOHOST_RESTART=1");
+    expect(/^SAMO_[A-Z0-9_]{1,60}$/.test(SETTINGS_RESTART_HEADER.split("=")[0]!)).toBe(false);
+  }, 30_000);
+
+  test("healthy: one restart of the app's unit, HEALTH=ok, exit 0; the restart and the health check ran while the step held the lock", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+      const res = s.stepInput(`${HEADER}SAMO_TEST_VALUE=${SECRET}\n`, "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout).toBe("SAMOHOST_SETTINGS_NAMES=SAMO_A,SAMO_TEST_VALUE\nSAMOHOST_SETTINGS_CHANGED=1\nSAMOHOST_SETTINGS_HEALTH=ok\n");
+      expect(readFileSync(env, "utf8")).toBe(`SAMO_A=1\nSAMO_TEST_VALUE=${SECRET}\n`);
+      expect(restarts(s)).toBe(1);
+      expect(s.calls()).toContain("systemctl restart shop");
+      expect(s.calls()).toContain("curl -s -o /dev/null -w %{http_code} --max-time 5 http://127.0.0.1:3000/healthz");
+      // fd 9 of the restart and of the health check is the lock file the step took with flock.
+      expect(readFileSync(lockFile(s), "utf8")).toBe("restart\ncurl\n");
+      expect(s.calls().indexOf("flock -n 9")).toBeLessThan(s.calls().indexOf("systemctl restart"));
+      expect(res.stdout + res.stderr + s.calls()).not.toContain(SECRET);
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("not healthy: the previous file is back, .prev gone, the app restarted again; exit 4, ROLLED_BACK=ok; all under the lock", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+      const res = s.stepInput(`${HEADER}SAMO_FAIL_START=1\n`, "settings-set");
+      expect(res.status, res.stderr).toBe(4);
+      expect(res.stdout).toBe(
+        "SAMOHOST_SETTINGS_NAMES=SAMO_A\nSAMOHOST_SETTINGS_CHANGED=1\nSAMOHOST_SETTINGS_HEALTH=fail\n" +
+          "SAMOHOST_SETTINGS_RESTART_FAILED=0\nSAMOHOST_SETTINGS_RESTORED=1\nSAMOHOST_SETTINGS_ROLLED_BACK=ok\n",
+      );
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+      expect(statSync(env).mode & 0o777).toBe(0o600);
+      expect(existsSync(`${env}.prev`)).toBe(false);
+      expect(restarts(s)).toBe(2);
+      const lock = readFileSync(lockFile(s), "utf8");
+      expect(lock.startsWith("restart\ncurl\n")).toBe(true);
+      expect(lock.split("\n").filter((l) => l === "restart").length).toBe(2);
+      expect(lock.endsWith("restart\ncurl\n")).toBe(true);
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("not healthy without a file before: the new file is removed; still not healthy after the restore: exit 6, RESTORED=1, ROLLED_BACK=fail", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      const env = join(s.base, "samo.env");
+      const set = s.stepInput(`${HEADER}SAMO_FAIL_START=1\n`, "settings-set");
+      expect(set.status).toBe(4);
+      expect(set.stdout).toContain("SAMOHOST_SETTINGS_ROLLED_BACK=ok\n");
+      expect(existsSync(env)).toBe(false);
+      // unset that leaves SAMO_FAIL_START: not healthy before and after, so the
+      // file is restored and the rollback is reported as failed.
+      writeFileSync(env, "SAMO_A=1\nSAMO_FAIL_START=1\n", { mode: 0o600 });
+      const unset = s.stepInput(`${HEADER}SAMO_A\n`, "settings-unset");
+      expect(unset.status).toBe(6);
+      expect(unset.stdout).toContain("SAMOHOST_SETTINGS_RESTORED=1\n");
+      expect(unset.stdout).toContain("SAMOHOST_SETTINGS_HEALTH=fail\n");
+      expect(unset.stdout).toContain("SAMOHOST_SETTINGS_ROLLED_BACK=fail\n");
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\nSAMO_FAIL_START=1\n");
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("the restart itself fails: the previous file is restored and started again; exit 4 when it is healthy, exit 6 (down) when it does not start", () => {
+    for (const [file, rolledBack, count, code] of [["restart-fails-once", "ok", 2, 4], ["restart-fails", "fail", 2, 6]] as const) {
+      const s = sandbox(UNIT_PARAMS, FAST);
+      try {
+        const env = join(s.base, "samo.env");
+        writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+        writeFileSync(join(s.dir, file), "");
+        const res = s.stepInput(`${HEADER}SAMO_A=2\n`, "settings-set");
+        expect(res.status, file).toBe(code);
+        expect(res.stdout, file).toContain("SAMOHOST_SETTINGS_HEALTH=fail\nSAMOHOST_SETTINGS_RESTART_FAILED=1\nSAMOHOST_SETTINGS_RESTORED=1\n");
+        expect(res.stdout, file).toContain(`SAMOHOST_SETTINGS_ROLLED_BACK=${rolledBack}\n`);
+        expect(readFileSync(env, "utf8"), file).toBe("SAMO_A=1\n");
+        expect(existsSync(`${env}.prev`), file).toBe(false);
+        expect(restarts(s), file).toBe(count);
+      } finally {
+        s.cleanup();
+      }
+    }
+  }, 30_000);
+
+  test("a hang-up (HUP, PIPE) during the action and an operator connection that is gone do not stop the restore", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+      writeFileSync(join(s.dir, "hup-on-restart"), "");
+      // stdout is a pipe whose reader has gone: every print fails from the start.
+      const input = join(s.dir, "input");
+      writeFileSync(input, `${HEADER}SAMO_FAIL_START=1\n`);
+      const res = spawnSync("bash", ["-c", `bash ${JSON.stringify(join(s.dir, "step"))} settings-set < ${JSON.stringify(input)} | true`], {
+        encoding: "utf8",
+        env: { PATH: `${join(s.dir, "bin")}:/usr/bin:/bin` },
+      });
+      expect(res.status).toBe(0);
+      expect(restarts(s)).toBe(2);
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+      expect(existsSync(`${env}.prev`)).toBe(false);
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("order in the script: trap before the read; nothing printed between the write and the end of the restore", () => {
+    for (const step of ["settings-set", "settings-unset"]) {
+      const lines = text.split("\n");
+      const start = lines.indexOf(`  ${step})`);
+      const end = lines.findIndex((l, i) => i > start && l === "    ;;");
+      const branch = lines.slice(start, end);
+      const trap = branch.indexOf("    trap '' HUP PIPE");
+      expect(trap, step).toBeGreaterThan(0);
+      expect(trap, step).toBeLessThan(branch.findIndex((l) => l.includes("samohost_settings_read")));
+      const write = branch.indexOf("    samohost_settings_write");
+      expect(write, step).toBeGreaterThan(trap);
+      expect(branch.slice(write + 1), step).toEqual(['    samohost_settings_finish "$changed"']);
+    }
+    // finish: restart, health and restore first; the first print comes after them.
+    const finish = fn("samohost_settings_finish");
+    const firstPrint = finish.findIndex((l) => /\becho\b|\bprintf\b|samohost_settings_print_names/.test(l));
+    const lastAction = Math.max(...finish.map((l, i) => (/restart_healthy|restore_prev/.test(l) ? i : -1)));
+    expect(firstPrint).toBeGreaterThan(lastAction);
+    for (const name of ["samohost_settings_restart_healthy", "samohost_settings_restore_prev"]) {
+      expect(fn(name).filter((l) => /\becho\b|\bprintf\b/.test(l)), name).toEqual([]);
+    }
+  }, 30_000);
+
+  test("without the header: no restart, HEALTH=skipped; the header with no unit in the script is refused", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      const res = s.stepInput("SAMO_A=1\n", "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout).toEndWith("SAMOHOST_SETTINGS_HEALTH=skipped\n");
+      expect(restarts(s)).toBe(0);
+    } finally {
+      s.cleanup();
+    }
+    const bare = sandbox();
+    try {
+      const res = bare.stepInput(`${HEADER}SAMO_A=1\n`, "settings-set");
+      expect(res.status).toBe(65);
+      expect(res.stderr).toContain("no service unit or health URL");
+      expect(existsSync(join(bare.base, "samo.env"))).toBe(false);
+    } finally {
+      bare.cleanup();
+    }
+  }, 30_000);
+
+  test("systemd gave up on the crashing unit (failed) or keeps restarting it: the wait ends at once, restore, start again; seconds, not 60 s", () => {
+    for (const mode of ["crash-fast", "crash-loop"]) {
+      const s = sandbox(UNIT_PARAMS); // the production wait of 60 s
+      try {
+        const env = join(s.base, "samo.env");
+        writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+        writeFileSync(join(s.dir, mode), "");
+        const started = Date.now();
+        const res = s.stepInput(`${HEADER}SAMO_FAIL_START=1\n`, "settings-set");
+        expect(Date.now() - started, mode).toBeLessThan(15_000);
+        expect(res.status, mode).toBe(4);
+        expect(res.stdout, mode).toContain("SAMOHOST_SETTINGS_RESTORED=1\nSAMOHOST_SETTINGS_ROLLED_BACK=ok\n");
+        expect(readFileSync(env, "utf8"), mode).toBe("SAMO_A=1\n");
+        expect(restarts(s), mode).toBe(2);
+      } finally {
+        s.cleanup();
+      }
+    }
+  }, 60_000);
+
+  test("every restart comes after reset-failed: an earlier start limit does not stop the new settings or the restore", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      writeFileSync(join(s.dir, "start-limited"), "");
+      const res = s.stepInput(`${HEADER}SAMO_A=1\n`, "settings-set");
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout).toEndWith("SAMOHOST_SETTINGS_HEALTH=ok\n");
+      const calls = s.calls().split("\n").filter((l) => /^systemctl (reset-failed|restart) /.test(l));
+      expect(calls).toEqual(["systemctl reset-failed shop", "systemctl restart shop"]);
+      // The restore's start: reset-failed again before it.
+      writeFileSync(join(s.dir, "restart-fails-once"), "");
+      writeFileSync(join(s.dir, "restarts"), "0\n");
+      const again = s.stepInput(`${HEADER}SAMO_A=2\n`, "settings-set");
+      expect(again.status).toBe(4);
+      const all = s.calls().split("\n").filter((l) => /^systemctl (reset-failed|restart) /.test(l));
+      expect(all.slice(2)).toEqual(["systemctl reset-failed shop", "systemctl restart shop", "systemctl reset-failed shop", "systemctl restart shop"]);
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("the restore cannot be done (a symbolic link appeared at .prev): exit 6, RESTORED=0, the app is not restarted with the new file again", () => {
+    const s = sandbox(UNIT_PARAMS, FAST);
+    try {
+      const env = join(s.base, "samo.env");
+      writeFileSync(env, "SAMO_A=1\n", { mode: 0o600 });
+      // The first restart makes .prev a link (as only root could), then fails.
+      writeFileSync(join(s.dir, "restart-fails"), "");
+      const res = s.stepInput(`${HEADER}SAMO_A=2\n`, "settings-set", );
+      expect(res.status).toBe(6);
+      expect(readFileSync(env, "utf8")).toBe("SAMO_A=1\n");
+      // Now with a link at .prev before the restore.
+      const s2 = sandbox(UNIT_PARAMS, [...FAST, ['samohost_settings_write\n    samohost_settings_finish', 'samohost_settings_write\n    rm -f "$SAMO_ENV.prev"; ln -s /etc/hostname "$SAMO_ENV.prev"\n    samohost_settings_finish']]);
+      try {
+        const env2 = join(s2.base, "samo.env");
+        writeFileSync(env2, "SAMO_A=1\n", { mode: 0o600 });
+        const bad = s2.stepInput(`${HEADER}SAMO_FAIL_START=1\n`, "settings-set");
+        expect(bad.status).toBe(6);
+        expect(bad.stdout).toContain("SAMOHOST_SETTINGS_RESTORED=0\nSAMOHOST_SETTINGS_ROLLED_BACK=fail\n");
+        expect(restarts(s2)).toBe(1);
+        expect(lstatSync(`${env2}.prev`).isSymbolicLink()).toBe(true);
+      } finally {
+        s2.cleanup();
+      }
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("LC_ALL=C: sizes are bytes and ranges are ASCII even when the caller's locale is UTF-8", () => {
+    const s = sandbox();
+    try {
+      const run = (input: string) =>
+        spawnSync("bash", [join(s.dir, "step"), "settings-set"], {
+          input,
+          encoding: "utf8",
+          env: { PATH: `${join(s.dir, "bin")}:/usr/bin:/bin`, LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" },
+        });
+      // 8193 two-byte characters: 16386 bytes but fewer than 16384 characters.
+      const big = run(`SAMO_A=${"é".repeat(8193)}\n`);
+      expect(big.status).toBe(65);
+      expect(big.stderr).toContain("samohost-settings: input too large");
+      const accented = run("SAMO_A=café\n");
+      expect(accented.status).toBe(65);
+      expect(accented.stderr).toContain("line 1 refused");
+      expect(existsSync(join(s.base, "samo.env"))).toBe(false);
+    } finally {
+      s.cleanup();
+    }
+  }, 30_000);
+
+  test("values travel only on stdin and through pipes: no here-string or here-document in the step script", () => {
+    expect(text).not.toContain("<<<");
+    expect(text).not.toMatch(/<<-?\s*['"]?[A-Za-z_]/);
+    const read = fn("samohost_settings_read");
+    expect(read).toContain('  raw="$(head -c $((SETTINGS_INPUT_MAX + ${#SETTINGS_RESTART_HEADER} + 2)); printf x)"');
+    expect(read).toContain("  done < <(printf '%s\\n' \"$raw\")");
+  }, 30_000);
 });

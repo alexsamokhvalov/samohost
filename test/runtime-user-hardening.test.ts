@@ -88,6 +88,11 @@ const SPLIT_SUDOERS = [
   ...["install", "build", "backup", "migrate", "seed", "release", "rollback", "cleanup"].map(
     (step) => `shop ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/shop/step ${step}`,
   ),
+  // samohost app settings: exactly these four, each with its exact argument.
+  "shop ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/shop/step settings-set",
+  "shop ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/shop/step settings-unset",
+  "shop ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/shop/step settings-restore",
+  "shop ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/shop/step settings-names",
 ].join("\n") + "\n";
 
 const SPLIT_UNIT = [
@@ -101,6 +106,7 @@ const SPLIT_UNIT = [
   "WorkingDirectory=/opt/shop/current",
   "EnvironmentFile=/opt/shop/staging.env",
   "EnvironmentFile=-/opt/shop/release.env",
+  "EnvironmentFile=-/opt/shop/samo.env",
   "ExecStart=/usr/bin/node dist/server.js",
   "Restart=always",
   "NoNewPrivileges=yes",
@@ -130,7 +136,7 @@ const SPLIT_UNIT = [
   "MemoryMax=50%",
   "TasksMax=256",
   "ReadWritePaths=/opt/shop/uploads",
-  "InaccessiblePaths=-/opt/shop/migrate.env -/opt/shop/.gh-token -/opt/shop/git-safe.conf -/opt/shop/app -/opt/shop/build -/opt/shop/build-cache",
+  "InaccessiblePaths=-/opt/shop/migrate.env -/opt/shop/.gh-token -/opt/shop/git-safe.conf -/opt/shop/samo.env -/opt/shop/samo.env.next -/opt/shop/samo.env.prev -/opt/shop/app -/opt/shop/build -/opt/shop/build-cache",
   "",
   "[Install]",
   "WantedBy=multi-user.target",
@@ -388,8 +394,27 @@ describe("new layout: deploy user's sudo rules", () => {
     expect(seen).toContain("/usr/bin/rm -f /etc/caddy/sites.d/00-main-shop.caddy");
   });
 
-  test("the deploy user has 20 rules: 12 exact commands and 8 step rules", () => {
-    expect(SPLIT_SUDOERS.trim().split("\n").length).toBe(20);
+  test("the deploy user has 24 rules: 12 exact commands, 8 build step rules and 4 settings step rules", () => {
+    expect(SPLIT_SUDOERS.trim().split("\n").length).toBe(24);
+  });
+
+  test("the settings rules name the step script of this app with one exact argument; no other rule names samo.env", () => {
+    const rules = writtenSudoersAndUnit("split").sudoers.trim().split("\n");
+    const settings = rules.filter((l) => l.includes(" settings-"));
+    expect(settings).toEqual(
+      ["settings-set", "settings-unset", "settings-restore", "settings-names"].map(
+        (step) => `shop ALL=(root) NOPASSWD: /usr/local/lib/samohost/apps/shop/step ${step}`,
+      ),
+    );
+    // sudo matches the arguments exactly: no wildcard, no extra argument, no
+    // path of another app (../) can be given.
+    const allowed = sudoMatcher(writtenSudoersAndUnit("split").sudoers);
+    const step = "/usr/local/lib/samohost/apps/shop/step";
+    expect(allowed(step, "settings-restore")).toBe(true);
+    expect(allowed(step, "settings-restore ../other")).toBe(false);
+    expect(allowed(step, "settings-set /opt/other/samo.env")).toBe(false);
+    expect(allowed("/usr/local/lib/samohost/apps/other/step", "settings-set")).toBe(false);
+    expect(rules.filter((l) => l.includes("samo.env"))).toEqual([]);
   });
 
   test("the sudo grant self-check still passes with the new rule count", () => {
@@ -437,10 +462,29 @@ describe("new layout: hardened systemd unit", () => {
       "-/opt/shop/migrate.env",
       "-/opt/shop/.gh-token",
       "-/opt/shop/git-safe.conf",
+      "-/opt/shop/samo.env",
+      "-/opt/shop/samo.env.next",
+      "-/opt/shop/samo.env.prev",
       "-/opt/shop/app",
       "-/opt/shop/build",
       "-/opt/shop/build-cache",
     ]);
+  });
+
+  test("the settings file is loaded right after release.env (missing is fine) and hidden from the process", () => {
+    const unit = writtenSudoersAndUnit("split").unit.split("\n");
+    const release = unit.indexOf("EnvironmentFile=-/opt/shop/release.env");
+    expect(release).toBeGreaterThan(0);
+    expect(unit[release + 1]).toBe("EnvironmentFile=-/opt/shop/samo.env");
+    expect(unit.filter((l) => l.includes("samo.env") && l.startsWith("EnvironmentFile"))).toEqual([
+      "EnvironmentFile=-/opt/shop/samo.env",
+    ]);
+  });
+
+  test("legacy layout: the unit and sudo rules name no settings file or settings step", () => {
+    const { sudoers, unit } = writtenSudoersAndUnit("legacy");
+    expect(sudoers).not.toContain("settings-");
+    expect(unit).not.toContain("samo.env");
   });
 });
 

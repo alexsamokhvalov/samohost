@@ -96,7 +96,7 @@ import {
 } from "./linux-user.ts";
 import { CADDY_VALIDATE_COMMAND, SAMOHOST_PROVENANCE_HEADER, staticMainVhostLines } from "./heal-script.ts";
 import { mainVhostTrustedProxies, planFromApp, renderVhost } from "../caddy/render.ts";
-import { migrateEnvFileOf, releaseEnvFileOf, splitLayoutPathError } from "./db-layout.ts";
+import { migrateEnvFileOf, releaseEnvFileOf, samoEnvFileOf, splitLayoutPathError } from "./db-layout.ts";
 import { buildModelPaths, buildStepScript, buildStepScriptPath, BUILD_STEP_NAMES } from "./build-steps.ts";
 import { CADDY_VALIDATE_AS_CADDY_FROM_ROOT, caddyLogOwnerRepairLines, caddyValidateSudoRule } from "../caddy/validate.ts";
 import { isIP } from "node:net";
@@ -204,6 +204,43 @@ export interface HostBootstrapOptions {
  */
 function sq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * §5 guard for the settings files (split layout): the app unit loads
+ * <appBase>/samo.env as root at every start. Refuse, without touching them, a
+ * symbolic link at samo.env, .next or .prev, or one of them that is not a
+ * regular file owned by root with no access for group and others. An earlier
+ * deploy user owned the app base in the legacy layout and may have left one.
+ * Only root (the settings steps) writes these files, always root 600, so a
+ * server operated by samohost never stops here.
+ */
+function samoEnvGuardLines(samoEnv: string): string[] {
+  const paths = [samoEnv, `${samoEnv}.next`, `${samoEnv}.prev`].map(sq).join(" ");
+  const fix = "look at it, remove it by hand, then run bootstrap again";
+  return [
+    `  # samohost app settings: systemd loads samo.env as root at every start. Refuse`,
+    `  # a link, or a file that root did not write, left by an earlier deploy user.`,
+    `  for _p in ${paths}; do`,
+    `    if [[ -L "$_p" ]]; then`,
+    `      echo "ERROR: $_p is a symbolic link; ${fix}" >&2`,
+    `      exit 1`,
+    `    fi`,
+    `    if [[ -e "$_p" ]]; then`,
+    `      _samo_env_ok=0`,
+    `      if [[ -f "$_p" ]]; then`,
+    `        _samo_env_stat="$(stat -c '%u %a' -- "$_p")"`,
+    `        if [[ "\${_samo_env_stat% *}" == 0 ]] && (( (8#\${_samo_env_stat#* } & 8#077) == 0 )); then`,
+    `          _samo_env_ok=1`,
+    `        fi`,
+    `      fi`,
+    `      if [[ "$_samo_env_ok" != 1 ]]; then`,
+    `        echo "ERROR: $_p is not a regular file owned by root with no access for group and others; ${fix}" >&2`,
+    `        exit 1`,
+    `      fi`,
+    `    fi`,
+    `  done`,
+  ];
 }
 
 /**
@@ -784,6 +821,7 @@ export function buildHostBootstrapScript(
           `  for _p in ${sq(`${appBase}/uploads`)} ${sq(appDir)} ${sq(tokenFile)} ${sq(gitSafeConf)}; do`,
           `    if [[ -L "$_p" ]]; then echo "ERROR: $_p is a symbolic link" >&2; exit 1; fi`,
           `  done`,
+          ...samoEnvGuardLines(samoEnvFileOf(appBase)),
           `  if [[ -L ${sq(releaseEnvFile)} ]]; then rm -f ${sq(releaseEnvFile)}; fi`,
           `  # uploads is created in §5c for the runtime user, never for the deploy user.`,
           `  install -d -m 755 -o ${sq(appUser)} -g ${sq(appUser)} ${sq(appDir)}`,
@@ -852,7 +890,7 @@ export function buildHostBootstrapScript(
       "",
     );
   } else if (!isStatic && runtimeUserUsable) {
-    for (const [what, cmd] of [["buildCmd", app.buildCmd], ["migrateCmd", app.migrateCmd], ["seedCmd", app.seedCmd]] as const) {
+    for (const [what, cmd] of [["buildCmd", app.buildCmd], ["migrateCmd", app.migrateCmd], ["seedCmd", app.seedCmd], ["healthUrl", app.healthUrl]] as const) {
       if (cmd !== undefined && /[\n\r]/.test(cmd)) {
         throw new Error(`${what} must be one line: it is written into the root-owned step script`);
       }
@@ -873,6 +911,8 @@ export function buildHostBootstrapScript(
       ...(app.migrateCmd !== undefined ? { migrateCmd: app.migrateCmd } : {}),
       ...(app.seedCmd !== undefined ? { seedCmd: app.seedCmd } : {}),
       includeBackup: databaseBackupEnabled,
+      serviceUnit: app.serviceUnit,
+      healthUrl: app.healthUrl,
     });
     push(
       `# ---------------------------------------------------------------------------`,
@@ -989,6 +1029,11 @@ export function buildHostBootstrapScript(
             `${appUser} ALL=(caddy) NOPASSWD: ${caddyValidateAsCaddy}`,
             `${appUser} ALL=(root) NOPASSWD: /usr/bin/tee ${releaseEnvFile}`,
             ...BUILD_STEP_NAMES.filter((step) => databaseBackupEnabled || step !== "backup").map((step) => `${appUser} ALL=(root) NOPASSWD: ${stepScriptPath} ${step}`),
+            // samohost app settings (src/app/settings.ts): the app's samo.env.
+            `${appUser} ALL=(root) NOPASSWD: ${stepScriptPath} settings-set`,
+            `${appUser} ALL=(root) NOPASSWD: ${stepScriptPath} settings-unset`,
+            `${appUser} ALL=(root) NOPASSWD: ${stepScriptPath} settings-restore`,
+            `${appUser} ALL=(root) NOPASSWD: ${stepScriptPath} settings-names`,
             "SAMOHOST_SPLIT_SUDOERS",
             "else",
           ]
@@ -1044,6 +1089,9 @@ export function buildHostBootstrapScript(
           `WorkingDirectory=${buildModel.currentLink}`,
           `EnvironmentFile=${envFile}`,
           `EnvironmentFile=-${releaseEnvFile}`,
+          // samohost app settings: root:root 600, read by systemd before the
+          // process starts; hidden from the process below. Missing is fine.
+          `EnvironmentFile=-${samoEnvFileOf(appBase)}`,
           `ExecStart=${execStart}`,
           "Restart=always",
           "NoNewPrivileges=yes",
@@ -1078,7 +1126,17 @@ export function buildHostBootstrapScript(
           "MemoryMax=50%",
           "TasksMax=256",
           `ReadWritePaths=${uploadsDir}`,
-          `InaccessiblePaths=${[migrateEnvFile, tokenFile, gitSafeConf, appDir, buildModel.buildDir, buildModel.cacheDir].map((x) => `-${x}`).join(" ")}`,
+          `InaccessiblePaths=${[
+            migrateEnvFile,
+            tokenFile,
+            gitSafeConf,
+            samoEnvFileOf(appBase),
+            `${samoEnvFileOf(appBase)}.next`,
+            `${samoEnvFileOf(appBase)}.prev`,
+            appDir,
+            buildModel.buildDir,
+            buildModel.cacheDir,
+          ].map((x) => `-${x}`).join(" ")}`,
           "",
           "[Install]",
           "WantedBy=multi-user.target",

@@ -20,6 +20,14 @@ import { isIP } from "node:net";
 import { checkCiGreen, type CiStatus } from "../app/cigate.ts";
 import { parseDeployOutcome, rollbackRecordsFailedSha, type DeployOutcome } from "../app/parse.ts";
 import { migrateEnvFileOf, releaseEnvFileOf } from "../app/db-layout.ts";
+import {
+  buildSettingsRemoteScript,
+  parseSettingNames,
+  parseSettingsInput,
+  redactSettingValues,
+  settingsPayload,
+  type SettingsOp,
+} from "../app/settings.ts";
 import { buildDeployScript } from "../app/script.ts";
 import { buildConfigHealScript } from "../app/heal-script.ts";
 import { isValidMainHost } from "../env/script.ts";
@@ -1013,6 +1021,192 @@ export async function runAppDeploy(
     }
   }
   return exitCode;
+}
+
+// ---------------------------------------------------------------------------
+// settings (src/app/settings.ts)
+// ---------------------------------------------------------------------------
+
+export interface AppSettingsInput {
+  vm: string;
+  app: string;
+  op: SettingsOp;
+  /** stdin: NAME=value lines (set) or NAME lines (unset); empty for list. */
+  payload: string;
+  noRestart: boolean;
+}
+
+export interface AppSettingsDeps {
+  /** Run the settings script remotely over one SSH connection (stdin). */
+  remote: RemoteScriptRunner;
+}
+
+/** The `--json` report: names only, never values. */
+export interface AppSettingsReport {
+  app: string;
+  vm: string;
+  op: SettingsOp;
+  names: string[];
+  changed: number;
+  restarted: boolean;
+  health: "ok" | "skipped";
+}
+
+/** Last value of a `SAMOHOST_SETTINGS_<key>=` line of the remote stdout. */
+function settingsMarker(stdout: string, key: string): string | undefined {
+  const prefix = `SAMOHOST_SETTINGS_${key}=`;
+  let found: string | undefined;
+  for (const line of stdout.split("\n")) {
+    if (line.startsWith(prefix)) found = line.slice(prefix.length).trim();
+  }
+  return found;
+}
+
+/**
+ * `samohost app settings set|unset|list <vm> <app>`: write, remove or list
+ * the SAMO_* settings in the app's samo.env, restart the app and check its
+ * health (set and unset, unless --no-restart); restore the previous file when
+ * the app is not healthy.
+ *
+ * Exit codes: 0 ok; 1 lookup; 2 usage or input; 3 the app has no settings
+ * steps (not bootstrapped again yet, or legacy layout); 4 not healthy after
+ * the change, previous file restored, app healthy again; 5 SSH or remote
+ * failure; 6 not healthy after the change and the app is DOWN now.
+ */
+export async function runAppSettings(
+  input: AppSettingsInput,
+  opts: { json: boolean },
+  vmStore: StateStore,
+  appStore: AppStore,
+  deps: AppSettingsDeps,
+  out: (s: string) => void,
+  err: (s: string) => void,
+): Promise<number> {
+  if (input.vm.includes("=") || input.app.includes("=")) {
+    err("error: settings are read from stdin, never from arguments");
+    return 2;
+  }
+  const vm = findVm(vmStore, input.vm);
+  if (vm === undefined) {
+    err(`error: VM not found in state: ${input.vm}`);
+    return 1;
+  }
+  const app = appStore.get(vm.id, input.app);
+  if (app === undefined) {
+    err(`error: app not found on vm ${vm.name}: ${input.app}`);
+    return 1;
+  }
+  if (app.kind === "static") {
+    err("error: settings are for node apps only");
+    return 1;
+  }
+  if (app.appUser === undefined) {
+    // The settings sudo rules belong to the deploy user; without one in the
+    // state there is nobody to connect as.
+    err(`error: ${app.name} on ${vm.name} has no deploy user in the state; settings need an app bootstrapped in the split layout`);
+    return 3;
+  }
+
+  let entries: Array<[string, string]> = [];
+  let names: string[] = [];
+  if (input.op === "set") {
+    const parsed = parseSettingsInput(input.payload);
+    if (!parsed.ok) {
+      err(`error: ${parsed.error}`);
+      return 2;
+    }
+    entries = parsed.entries;
+  } else if (input.op === "unset") {
+    const parsed = parseSettingNames(input.payload);
+    if (!parsed.ok) {
+      err(`error: ${parsed.error}`);
+      return 2;
+    }
+    names = parsed.names;
+  }
+  // Every text that comes back from the server is passed on with the values
+  // replaced, in case a remote tool echoes one.
+  const redact = (text: string): string => redactSettingValues(text, entries.map(([, value]) => value));
+
+  const restart = input.op !== "list" && !input.noRestart;
+  const script = buildSettingsRemoteScript(app, input.op, settingsPayload(input.op, entries, names), { restart });
+  let result: SpawnResult;
+  try {
+    // The deploy user: the four settings sudo rules are its rules.
+    result = await deps.remote({ ...vm, sshUser: app.appUser }, script);
+  } catch (e) {
+    err(redact(`error: remote settings connection failed: ${e instanceof Error ? e.message : String(e)}`));
+    return 5;
+  }
+
+  // Lines that are not our markers (warnings, the step's refusals) go to err.
+  const passOn = [
+    ...result.stdout.split("\n").filter((line) => !line.startsWith("SAMOHOST_SETTINGS_")),
+    ...result.stderr.split("\n"),
+  ].filter((line) => line.trim() !== "");
+  for (const line of passOn) err(redact(line));
+
+  const error = settingsMarker(result.stdout, "ERROR");
+  if (error === "legacy") {
+    err(`error: ${app.name} uses the old server layout; settings need the split layout`);
+    return 3;
+  }
+  if (error === "not-prepared" || result.code === 3) {
+    err(`error: ${app.name} on ${vm.name} has no settings steps yet; run 'samohost app bootstrap' for it again first`);
+    return 3;
+  }
+  if (settingsMarker(result.stdout, "HEALTH") === "fail" || result.code === 4 || result.code === 6) {
+    const restartFailed = settingsMarker(result.stdout, "RESTART_FAILED") === "1";
+    const why = restartFailed ? "did not restart with the new settings" : "was not healthy with the new settings";
+    // ROLLED_BACK=ok is printed only after the app answered 200 with the
+    // restored file; the step never prints it with exit 6. A lost exit code
+    // (the connection ended after the output) does not change that.
+    if (result.code !== 6 && settingsMarker(result.stdout, "ROLLED_BACK") === "ok") {
+      err(`error: ${app.name} on ${vm.name} ${why}; the previous settings were restored and the app is healthy again`);
+      return 4;
+    }
+    // Every other outcome of a failed check: the app is down now.
+    const unit = app.serviceUnit;
+    err(
+      `error: ${app.name} on ${vm.name} is DOWN; on the server run: ` +
+        `sudo systemctl reset-failed ${unit}; sudo systemctl restart ${unit}; journalctl -u ${unit} -n 50`,
+    );
+    err(
+      settingsMarker(result.stdout, "RESTORED") === "1"
+        ? `error: it ${why}; the previous settings were restored, but the app did not become healthy with them`
+        : `error: it ${why}; the previous settings could not be restored: samo.env still holds the new settings, samo.env.prev the previous ones`,
+    );
+    return 6;
+  }
+  const health = settingsMarker(result.stdout, "HEALTH");
+  if (result.code !== 0 || (health !== "ok" && health !== "skipped")) {
+    err(`error: settings ${input.op} failed on ${vm.name} (remote exit ${result.code})`);
+    return 5;
+  }
+
+  const nowNames = settingsMarker(result.stdout, "NAMES") ?? "";
+  const report: AppSettingsReport = {
+    app: app.name,
+    vm: vm.name,
+    op: input.op,
+    names: nowNames === "" ? [] : nowNames.split(","),
+    changed: Number(settingsMarker(result.stdout, "CHANGED") ?? "0"),
+    restarted: restart,
+    health,
+  };
+  if (opts.json) {
+    out(JSON.stringify(report));
+  } else if (input.op === "list") {
+    for (const name of report.names) out(name);
+  } else {
+    out(`settings ${input.op} for ${app.name} on ${vm.name}: ${report.changed} changed; names now: ${report.names.join(", ") || "(none)"}`);
+    out(`health: ${health}`);
+  }
+  return 0;
+}
+
+export function defaultAppSettingsDeps(): AppSettingsDeps {
+  return { remote: defaultRemoteScriptRunner() };
 }
 
 // ---------------------------------------------------------------------------

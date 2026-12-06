@@ -136,6 +136,8 @@ describe("§5d build user and step script", () => {
         envFile: app.envFile!, migrateEnvFile: "/opt/shop/migrate.env", releaseEnvFile: "/opt/shop/release.env", database: "shop",
         tokenFile: "/opt/shop/.gh-token", gitSafeConf: "/opt/shop/git-safe.conf", buildCmd: app.buildCmd,
         ...(app.migrateCmd !== undefined ? { migrateCmd: app.migrateCmd } : {}),
+        // samohost app settings: the step restarts the app and checks its health itself.
+        serviceUnit: app.serviceUnit, healthUrl: app.healthUrl,
       });
       expect(readFileSync(join(r.lib, "apps", "shop", "step"), "utf8")).toBe(r.replace(expected));
       expect(r.calls()).toContain(`chown root:root ${r.lib}/apps/shop/step.next`);

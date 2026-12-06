@@ -42,8 +42,10 @@ import {
   runAppClearFailed,
   runAppBootstrap,
   runAppHeal,
+  runAppSettings,
   defaultAppDeployDeps,
   defaultAppHealDeps,
+  defaultAppSettingsDeps,
   defaultAppStore,
   type AppRegisterInput,
   type AppRegisterFromTomlInput,
@@ -53,6 +55,7 @@ import {
   type AppClearFailedInput,
   type AppBootstrapInput,
   type AppHealInput,
+  type AppSettingsInput,
 } from "./commands/app.ts";
 import {
   runTriggerRun,
@@ -173,6 +176,8 @@ Usage:
   samohost app status <vm> <app> [--json]
   samohost app clear-failed <vm> <app> [--json]
   samohost app bootstrap <vm> <app> --app-user <user> [options]
+  samohost app settings set|unset <vm> <app> [--no-restart] [--json]
+  samohost app settings list <vm> <app> [--json]
   samohost env plan <vm> <app> (--branch <b> [--destroy] | --host-prep) [options]
   samohost env create <vm> <app> --branch <b> [--db dblab|template|none] [--json]
   samohost env list <vm> [--app <name>] [--json]
@@ -322,6 +327,32 @@ app bootstrap options (PR-A1+A2 — ONE-TIME OS bootstrap + DB + env + clone;
                              (default: app_user; deploy.sh rotates the password)
   --seed-owner-login <name>  value for SEED_OWNER_LOGIN in the env file
                              (default: owner)
+
+app settings (SAMO_* settings of a node app in /opt/<app>/samo.env, root 600,
+  loaded by the app's service; needs the split layout and a bootstrap by this
+  version). set reads NAME=value lines from stdin, unset reads NAME lines;
+  never from arguments. SAMO_RELEASE_*, SAMO_ENV and SAMO_BRANCH are
+  reserved (set by samohost). Output names only, never values:
+  A value is 1 to 4096 of A-Z a-z 0-9 . _ ~ + / = : @ , - and nothing else
+  (no space, quote, #, $, backslash, newline or non-ASCII byte); such a value
+  reaches the app byte for byte, and any other value is refused (exit 2). At
+  most 32 settings and 16384 bytes of input per call.
+  set and unset restart the app and wait up to 60 s for its health URL (less
+  when systemd gives up on it); when it is not healthy, the previous file is
+  put back and the app started again with it. Do not run during a deploy of
+  the same app: a deploy step is refused while settings run, and the other
+  way round.
+  --no-restart               write the file only; the app gets the change at
+                             its next restart (usually the next deploy), with
+                             no health check and no automatic restore then
+  --json                     {"app","vm","op","names","changed","restarted","health"}
+  samo.env.prev keeps the values before the last change (root 600, readable
+  by root only) until the next change.
+  exit codes: 0 ok, 1 lookup, 2 usage or input, 3 no settings steps on the
+  server (run app bootstrap again), 4 not healthy with the new settings;
+  previous settings restored and the app healthy again, 5 SSH or remote
+  failure or refused by the server, 6 not healthy with the new settings and
+  the app is DOWN now (the message says what to run)
 
 env options (per-branch preview environments — SOLO plan, one shared VM):
   --branch <branch>          git branch the env tracks (required except --host-prep)
@@ -538,6 +569,12 @@ export interface ParsedAppHeal {
   json: boolean;
 }
 
+export interface ParsedAppSettings {
+  kind: "app-settings";
+  input: AppSettingsInput;
+  json: boolean;
+}
+
 export interface ParsedEnvPlan {
   kind: "env-plan";
   input: EnvPlanInput;
@@ -667,6 +704,7 @@ export type ParsedCommand =
   | ParsedAppClearFailed
   | ParsedAppBootstrap
   | ParsedAppHeal
+  | ParsedAppSettings
   | ParsedEnvPlan
   | ParsedEnvCreate
   | ParsedEnvList
@@ -1358,7 +1396,7 @@ function parseLogs(args: string[]): ParsedLogs {
   };
 }
 
-type AppSub = "register" | "plan" | "deploy" | "status" | "clear-failed" | "bootstrap" | "heal";
+type AppSub = "register" | "plan" | "deploy" | "status" | "clear-failed" | "bootstrap" | "heal" | "settings";
 
 const APP_SUBS: readonly AppSub[] = [
   "register",
@@ -1368,6 +1406,7 @@ const APP_SUBS: readonly AppSub[] = [
   "clear-failed",
   "bootstrap",
   "heal",
+  "settings",
 ];
 
 function parseApp(args: string[]): ParsedCommand {
@@ -1396,7 +1435,43 @@ function parseApp(args: string[]): ParsedCommand {
       return parseAppBootstrap(rest);
     case "heal":
       return parseAppHeal(rest);
+    case "settings":
+      return parseAppSettings(rest);
   }
+}
+
+/**
+ * `app settings set|unset|list <vm> <app> [--no-restart] [--json]`. Names and
+ * values come only from stdin (read by main), never from an argument.
+ */
+function parseAppSettings(args: string[]): ParsedAppSettings {
+  if (args.some((arg) => arg.includes("="))) {
+    throw new UsageError("settings are read from stdin, never from arguments");
+  }
+  const op = args[0];
+  if (op !== "set" && op !== "unset" && op !== "list") {
+    throw new UsageError("app settings requires set | unset | list");
+  }
+  let json = false;
+  let noRestart = false;
+  const positional: string[] = [];
+  for (const arg of args.slice(1)) {
+    if (arg === "--json") {
+      json = true;
+    } else if (arg === "--no-restart" && op !== "list") {
+      noRestart = true;
+    } else if (arg.startsWith("-")) {
+      throw new UsageError(`unknown flag for app settings ${op}: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (positional.length !== 2) throw new UsageError(`app settings ${op} requires <vm> <app>`);
+  return {
+    kind: "app-settings",
+    input: { vm: positional[0]!, app: positional[1]!, op, payload: "", noRestart },
+    json,
+  };
 }
 
 /** Shared: collect leading positional args (until the first flag). */
@@ -2590,6 +2665,17 @@ export async function main(
         new StateStore(),
         defaultAppStore(),
         defaultAppHealDeps(),
+        out,
+        err,
+      );
+    case "app-settings":
+      return runAppSettings(
+        // set and unset read their lines from stdin; list reads nothing.
+        cmd.input.op === "list" ? cmd.input : { ...cmd.input, payload: readFileSync(0, "utf8") },
+        { json: cmd.json },
+        new StateStore(),
+        defaultAppStore(),
+        defaultAppSettingsDeps(),
         out,
         err,
       );
